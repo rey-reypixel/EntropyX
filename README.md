@@ -1,43 +1,61 @@
-# WatchRansom - Ransomware Detection and Prevention System
+# EntropyX: Real-Time Behavioral Ransomware Detection for Windows
 
-A proactive ransomware detection system using behavioral analysis, anomaly detection, and artificial intelligence to identify malicious encryption activities before system compromise.
+EntropyX watches how programs behave on Windows (files, processes, network)
+and flags encryption and locker ransomware from that behavior, using two
+models side by side: a supervised **XGBoost** classifier and an
+**autoencoder** trained only on normal activity, to catch unknown (zero-day)
+behavior.
 
-## Features
+The project also includes a thorough audit of the gap between "the model
+tests well offline" and "the system works when it actually runs". The
+numbers below are the honest ones from that audit.
 
-- **Real-Time Monitoring**: Monitors file system, process, and network activities
-- **AI-Powered Detection**: Uses XGBoost for supervised classification and Autoencoder for anomaly detection
-- **Behavioral Analysis**: Tracks 13 key behavioral features indicative of ransomware
-- **Alert System**: Multi-level alerting (INFO, WARNING, CRITICAL) with detailed logging
-- **Zero-Day Detection**: Anomaly detection for unknown threats
-- **Configurable**: JSON-based configuration for easy customization
+## Results (honest numbers)
+
+| What | Result | Source |
+|---|---|---|
+| XGBoost accuracy, grouped 10×10-fold CV | **85.5%** (95% interval 84.9–86.1%) | `results/cross_validation_repeated.json` |
+| Earlier reported 98.1% | ❌ Superseded: 61% of rows have an identical twin, so shuffled CV memorised them | `results/data_quality.json` |
+| Autoencoder held-out F1, 10 seeds | 0.637 ± 0.020 | `results/autoencoder_variance.json` |
+| Monitor self-noise after fixes | Down 97.8% (anomaly score 280.47 → 6.23, no attack) | `results/negative_control.json` |
+| Live attack vs no-attack anomaly score | 13.45 vs 6.23 (2.16×, correct direction) | `results/finding12_attack_verification.json` |
+
+## Known limitations
+
+- **The classifier misses the demo attack.** During the simulated attack it
+  still says goodware (99.85%). Its top feature, `directory_enumerated`, can
+  only reach ~9 in the small demo folder, against a training median of 14
+  and p90 of 809 for encryptor ransomware.
+- **The anomaly threshold isn't recalibrated** to the new, lower noise floor,
+  so a CRITICAL alert can still fire on ordinary activity.
+- **Encryptor recall is capped** by the 12-feature projection: some
+  encryptor and goodware rows collapse to the same feature vector.
+- **Registry monitoring is a placeholder.**
+- **Ransomware rows are reused** for both threshold search and final F1 in
+  the autoencoder study, because only one ransomware dataset exists.
 
 ## Architecture
 
 ```
-WatchRansom/
-├── monitor/              # Real-time monitoring components
-│   ├── file_monitor.py      # File system event monitoring
-│   ├── process_monitor.py   # Process creation and activity
-│   ├── network_monitor.py   # Network connection tracking
-│   ├── registry_monitor.py   # Registry change detection (placeholder)
-│   ├── event_collector.py    # Centralized event aggregation
-│   ├── alert_system.py       # Alerting and notification system
-│   └── start_monitoring.py  # Monitoring orchestration
-├── src/                  # ML training and inference
-│   ├── preprocessing.py      # Data preprocessing pipeline
-│   ├── train_xgboost.py      # Full-feature XGBoost training
-│   ├── train_practical_xgboost.py  # Pruned XGBoost training
-│   ├── train_autoencoder.py  # Autoencoder for anomaly detection
-│   ├── evaluate_autoencoder.py    # Autoencoder evaluation
-│   ├── evaluate_isolation_forest.py # Isolation Forest evaluation
-│   ├── inference_engine.py   # Real-time ML inference
-│   └── feature_importance.py # Feature importance analysis
-├── models/               # Trained ML models and scalers
-├── datasets/             # Training datasets
-├── monitor/logs/         # Runtime logs (events, alerts)
-├── config.json           # System configuration
-└── main.py               # Main entry point
+EntropyX/
+├── monitor/          # Real-time monitors (file, process, network, registry
+│                     #   placeholder), event collector, alert system
+├── src/              # Preprocessing, training, inference engine,
+│                     #   event aggregation, prevention system, evaluation
+├── scripts/          # Audit studies: grouped/repeated CV, data quality,
+│                     #   negative control, autoencoder variance, final training
+├── results/          # JSON outputs of every audit study
+├── models/           # Trained models and scalers (+ dated backups)
+├── datasets/         # Source dataset and self-collected normal activity
+├── demo/             # Harmless ransomware-behavior simulator + runbook
+├── tests/            # pytest suite
+├── paper_draft/      # IEEE-style paper draft
+├── config.json       # Thresholds and monitor settings
+└── main.py           # Entry point
 ```
+
+Full write-ups: `report.txt` (every change and why), `bugs_debugs.txt`
+(all 13 findings), `please_study_this.txt` (study guide).
 
 ## Installation
 
@@ -112,157 +130,39 @@ Edit `config.json` to customize the system:
 }
 ```
 
-## Detection Logic
+## Detection logic
 
-### Supervised Classification (XGBoost)
+- **XGBoost classifier:** three classes, G (goodware), E (encryptor
+  ransomware), L (locker ransomware). CRITICAL alert above 70% confidence.
+- **Autoencoder:** trained only on goodware; high reconstruction error means
+  anomalous behavior.
+- **Alert levels:** CRITICAL, WARNING, INFO, logged to
+  `monitor/logs/alerts.csv` and `alerts.json`.
 
-- **Classes**: G (Goodware), E (Encryption Ransomware), L (Locker Ransomware)
-- **Features**: 13 behavioral features including file operations, registry changes, API calls, network activity
-- **Threshold**: >70% confidence triggers CRITICAL alert
+### The 12 behavioral features
 
-### Anomaly Detection (Autoencoder)
+`file_read`, `file_created`, `regkey_written`, `regkey_read`, `apistats`,
+`command_line`, `directory_enumerated`, `dll_loaded`, `tree_command_line`,
+`arguments`, `urls`, `proc_pid`. They are collected per 30-second window.
+`dll_loaded` is clipped at 150 to remove the monitor's own library-loading
+noise.
 
-- Trained ONLY on goodware to learn normal behavior patterns
-- High reconstruction error indicates anomalous (potentially malicious) activity
-- Enables zero-day threat detection
+## Safe demo
 
-### Alert Levels
+`demo/simulate_ransomware_behavior.py` mimics ransomware behavior on a
+throwaway folder without real encryption or harm. See `demo/DEMO_RUNBOOK.md`.
 
-- **CRITICAL**: Ransomware detected with high confidence (>70%) or high anomaly score (>0.8)
-- **WARNING**: Suspicious activity with moderate confidence (>50%) or moderate anomaly (>0.5)
-- **INFO**: Normal activity confirmed
-
-## Behavioral Features
-
-The system monitors 13 key features:
-
-1. `file_read` - File read operations
-2. `file_created` - File creation events
-3. `regkey_written` - Registry key modifications
-4. `regkey_read` - Registry key reads
-5. `apistats` - API call statistics
-6. `command_line` - Command line arguments
-7. `directory_enumerated` - Directory enumeration (reconnaissance)
-8. `dll_loaded` - DLL loading activity
-9. `tree_command_line` - Process tree command lines
-10. `arguments` - Number of process arguments
-11. `urls` - Network connections/URLs
-12. `proc_pid` - Process identification
-
-## Usage Examples
-
-### Data Collection Mode
-
-Collect system events without ML classification:
+## Tests
 
 ```bash
-python main.py --no-ml
+pytest tests
 ```
 
-### Custom Folder Monitoring
+## Dataset
 
-Monitor a specific directory:
-
-```bash
-python main.py --folder "C:\Users\Documents"
-```
-
-### Silent Mode (No Console Alerts)
-
-Modify `config.json`:
-
-```json
-{
-  "alerts": {
-    "console_output": false
-  }
-}
-```
-
-## Model Training
-
-### Preprocessing
-
-```bash
-python src/preprocessing.py
-```
-
-This performs:
-- Data cleaning and validation
-- Label encoding (G, E, L)
-- Feature scaling with StandardScaler
-- Train-test split (80/20)
-
-### Training XGBoost
-
-```bash
-python src/train_practical_xgboost.py
-```
-
-Outputs:
-- `models/practical_xgboost.pkl` - Trained model
-- `models/practical_scaler.pkl` - Feature scaler
-- Accuracy metrics and classification report
-
-### Training Autoencoder
-
-```bash
-python src/train_autoencoder.py
-```
-
-Outputs:
-- `models/autoencoder_model.keras` - Neural network model
-- `models/autoencoder_scaler.pkl` - Feature scaler
-- Training history and validation metrics
-
-### Evaluation
-
-```bash
-# Evaluate autoencoder
-python src/evaluate_autoencoder.py
-
-# Evaluate isolation forest
-python src/evaluate_isolation_forest.py
-
-# Feature importance
-python src/feature_importance.py
-```
-
-## Troubleshooting
-
-### ML Components Failed to Load
-
-If you see "Failed to initialize ML components":
-- Ensure models are trained (check `models/` directory)
-- Verify all dependencies are installed
-- Run with `--no-ml` flag for data collection mode
-
-### Permission Denied Errors
-
-Some monitors require administrator privileges:
-- Run terminal/command prompt as Administrator
-- Process and network monitoring need elevated permissions
-
-### High False Positive Rate
-
-Adjust thresholds in `config.json`:
-```json
-{
-  "ml": {
-    "classification_threshold": 0.8,
-    "anomaly_threshold": 0.6
-  }
-}
-```
-
-## Future Enhancements
-
-- [ ] Implement registry monitoring
-- [ ] Add email/SMS alert notifications
-- [ ] Web dashboard for real-time monitoring
-- [ ] Automatic threat response (process termination, file quarantine)
-- [ ] Integration with SIEM systems
-- [ ] Multi-platform support (Linux, macOS)
+Herrera-Silva, J.A.; Hernández-Álvarez, M. "Dynamic Feature Dataset for
+Ransomware Detection Using Machine Learning Algorithms." *Sensors* 2023,
+23(3), 1053. DOI: [10.3390/s23031053](https://doi.org/10.3390/s23031053)
 
 ## License
 
